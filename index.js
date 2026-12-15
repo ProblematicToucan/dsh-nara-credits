@@ -213,7 +213,6 @@ function normalizeSnapshot(body) {
       tokensMonth: num(usage.tokens_month),
       tokensAllTime: num(usage.tokens_all_time),
     },
-    modelCount: Array.isArray(body.models) ? body.models.length : null,
   }
 }
 
@@ -345,7 +344,7 @@ function describeModels(ctx, state) {
     count: models.length,
     list: models.map(model => ({ id: model.id, name: typeof model.name === 'string' ? model.name : model.id })),
     syncedAt: state.syncedAt,
-    syncing: state.syncing,
+    syncing: state.sync !== undefined,
     error: state.error,
   }
 }
@@ -358,56 +357,64 @@ function describeModels(ctx, state) {
  * (a tuned context window, reasoning efforts) for ids the listing still offers,
  * and an id the listing dropped is removed.
  *
+ * A sync occupies `state.sync` while it runs. A concurrent caller shares that
+ * promise instead of starting a second write, because two `configEditor`
+ * writes interleaved would race the Loader's reconciliation and fail with
+ * "Configuration entry changed during reload". The lock is cleared in a
+ * `finally` that runs only after the promise it belongs to settles, so a losing
+ * caller can never release it early.
+ *
  * @param ctx - Host context carrying `credentials` and `configEditor`.
  * @param state - in-memory sync state.
  * @returns the merged model list.
  */
-async function syncModels(ctx, state) {
-  if (state.syncing) {
-    throw new CreditRefusal(409, 'sync-in-progress', 'A model sync is already running.')
-  }
-  state.syncing = true
-  try {
-    const resolved = await resolveKey(ctx)
-    const listed = await fetchModelListing(resolved?.key, AbortSignal.timeout(20_000))
-    const row = findProviderRow(ctx)
-    if (row === undefined) {
-      await ctx.configEditor.insert({
-        id: PROVIDER_ROW_ID,
-        name: PROVIDER_ROW_MODULE,
-        config: {
-          provider: PROVIDER_ROUTE,
-          displayName: PROVIDER_LABEL,
-          apiKeyEnv: KEY_REF,
-          api: PROVIDER_API,
-          baseURL: PROVIDER_BASE_URL,
-          models: listed,
-        },
-      })
-    } else {
-      const existing = configuredModels(row)
-      const existingById = new Map(
-        existing.filter(model => model !== null && typeof model === 'object' && typeof model.id === 'string')
-          .map(model => [model.id, model]),
-      )
-      const merged = listed.map(model => ({ ...model, ...(existingById.get(model.id) ?? {}) }))
-      if (!deepEqual(existing, merged)) {
-        await ctx.configEditor.edit(row.entry, (current, inherited) => ({
-          ...inherited,
-          ...current,
-          models: merged,
-        }))
+function syncModels(ctx, state) {
+  if (state.sync !== undefined) return state.sync
+  const run = (async () => {
+    try {
+      const resolved = await resolveKey(ctx)
+      const listed = await fetchModelListing(resolved?.key, AbortSignal.timeout(20_000))
+      const row = findProviderRow(ctx)
+      if (row === undefined) {
+        await ctx.configEditor.insert({
+          id: PROVIDER_ROW_ID,
+          name: PROVIDER_ROW_MODULE,
+          config: {
+            provider: PROVIDER_ROUTE,
+            displayName: PROVIDER_LABEL,
+            apiKeyEnv: KEY_REF,
+            api: PROVIDER_API,
+            baseURL: PROVIDER_BASE_URL,
+            models: listed,
+          },
+        })
+      } else {
+        const existing = configuredModels(row)
+        const existingById = new Map(
+          existing.filter(model => model !== null && typeof model === 'object' && typeof model.id === 'string')
+            .map(model => [model.id, model]),
+        )
+        const merged = listed.map(model => ({ ...model, ...(existingById.get(model.id) ?? {}) }))
+        if (!deepEqual(existing, merged)) {
+          await ctx.configEditor.edit(row.entry, (current, inherited) => ({
+            ...inherited,
+            ...current,
+            models: merged,
+          }))
+        }
       }
+      state.syncedAt = new Date().toISOString()
+      state.error = null
+      return listed
+    } catch (error) {
+      state.error = error instanceof Error ? error.message : String(error)
+      throw error
+    } finally {
+      if (state.sync === run) state.sync = undefined
     }
-    state.syncedAt = new Date().toISOString()
-    state.error = null
-    return listed
-  } catch (error) {
-    state.error = error instanceof Error ? error.message : String(error)
-    throw error
-  } finally {
-    state.syncing = false
-  }
+  })()
+  state.sync = run
+  return run
 }
 
 /**
@@ -456,6 +463,11 @@ async function resolveKey(ctx) {
  * @returns the payload for the browser.
  */
 async function readStatus(ctx, state) {
+  // A successful account read means the gateway is reachable again, so an
+  // earlier model-sync failure is no longer the current truth. Without this
+  // the panel would keep showing a stale "could not reach" error until the
+  // next manual Sync even though everything works.
+  state.error = null
   const resolved = await resolveKey(ctx)
   if (resolved === undefined) {
     return withModels(ctx, state, { signedIn: false, signedOutReason: 'no-key' })
@@ -477,7 +489,8 @@ async function readStatus(ctx, state) {
  * @param apiKey - the candidate key from the browser.
  * @returns the fresh account snapshot.
  */
-async function signIn(ctx, apiKey) {  if (!KEY_PATTERN.test(apiKey)) {
+async function signIn(ctx, apiKey) {
+  if (!KEY_PATTERN.test(apiKey)) {
     throw new CreditRefusal(400, 'invalid-key-format', 'That does not look like a NaraRouter key. Keys start with sk-nry-.')
   }
   const account = await fetchAccount(apiKey, AbortSignal.timeout(15_000))
@@ -547,7 +560,7 @@ async function respond(req, res, method, run) {
  */
 export function apply(ctx) {
   /** In-memory model-sync state; the configured list itself lives in the profile patch. */
-  const state = { syncedAt: null, error: null, syncing: false }
+  const state = { syncedAt: null, error: null, sync: undefined }
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
