@@ -1,9 +1,9 @@
 {
   "name": "@local/nara-credits",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
-  "description": "NaraRouter credit balance, quota and sign-in in Settings.",
+  "description": "NaraRouter credit balance, quota and sign-in in Settings, plus Nara model list sync to the nara provider route.",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",

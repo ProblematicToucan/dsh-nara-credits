@@ -18,11 +18,12 @@
 export const name = 'nara-credits'
 
 /**
- * The browser route carrier and the credential store. Authentication is not a
+ * The browser route carrier, the credential store, and the profile config
+ * editor that owns the nara provider row's model list. Authentication is not a
  * service dependency here: the web server authorizes every route from its own
  * `auth` policy (see `respond`).
  */
-export const inject = ['webServer', 'credentials']
+export const inject = ['webServer', 'credentials', 'configEditor']
 
 /** Gateway base URL; every account read goes through the OpenAI-compatible surface. */
 const BASE_URL = 'https://router.bynara.id'
@@ -43,6 +44,24 @@ const RECORD_KEY = 'nara-credits/account'
 const STATUS_PATH = '/nara-credits/status'
 const SIGN_IN_PATH = '/nara-credits/sign-in'
 const SIGN_OUT_PATH = '/nara-credits/sign-out'
+const SYNC_PATH = '/nara-credits/sync-models'
+
+/**
+ * The pi-ai provider row that serves Nara models in this profile, and the
+ * module that provides it. The row is inserted into the profile patch on the
+ * first sync; it is a plain `@deepseek-ai/dsh-llm-pi-ai/provider` row, so the
+ * Models page recognizes it as a pi-ai profile and edits it like any other.
+ */
+const PROVIDER_ROW_ID = 'llm-pi-ai-nara'
+const PROVIDER_ROW_MODULE = '@deepseek-ai/dsh-llm-pi-ai/provider'
+/** Route key the Models page and model selectors use. */
+const PROVIDER_ROUTE = 'nara'
+/** Display label in the provider list. */
+const PROVIDER_LABEL = 'NaraRouter'
+/** Wire protocol the gateway speaks. */
+const PROVIDER_API = 'openai-completions'
+/** OpenAI-compatible endpoint; model listing lives beside it. */
+const PROVIDER_BASE_URL = `${BASE_URL}/v1`
 
 /** Nara keys are `sk-nry-` plus a random secret. */
 const KEY_PATTERN = /^sk-nry-[A-Za-z0-9_-]{8,}$/
@@ -199,6 +218,210 @@ function normalizeSnapshot(body) {
 }
 
 /**
+ * Normalize one `/v1/models` row into a pi-ai model profile.
+ *
+ * The gateway lists `context_window`, `vision`, and occasionally
+ * `max_output_tokens`. Reasoning levels are deliberately not guessed: sending a
+ * wire-level `reasoning_effort` the gateway does not understand would break
+ * requests, so a model keeps whatever a user configured and otherwise carries
+ * no reasoning control.
+ *
+ * @param data - the parsed `data` array of the listing.
+ * @returns model profiles keyed by id in listing order, malformed rows skipped.
+ */
+function normalizeModels(data) {
+  const byId = new Map()
+  for (const raw of data) {
+    if (raw === null || typeof raw !== 'object') continue
+    const id = typeof raw.id === 'string' ? raw.id.trim() : ''
+    if (id === '' || byId.has(id)) continue
+    const entry = { id }
+    if (typeof raw.name === 'string' && raw.name.trim() !== '') entry.name = raw.name.trim()
+    const contextWindow = num(raw.context_window)
+    if (contextWindow !== null && contextWindow > 0) entry.contextWindow = Math.round(contextWindow)
+    const maxTokens = num(raw.max_output_tokens)
+    if (maxTokens !== null && maxTokens > 0) entry.maxTokens = Math.round(maxTokens)
+    entry.input = raw.vision === true ? ['text', 'image'] : ['text']
+    byId.set(id, entry)
+  }
+  return [...byId.values()]
+}
+
+/**
+ * Fetch the gateway's model listing.
+ *
+ * The listing answers anonymously on this gateway, so a key that has stopped
+ * working does not block the catalog refresh; the account page already reports
+ * that key as rejected.
+ *
+ * @param apiKey - the current key, when signed in.
+ * @param signal - caller cancellation.
+ * @returns normalized model profiles.
+ */
+async function fetchModelListing(apiKey, signal) {
+  const headersFor = key => (key === undefined
+    ? { accept: 'application/json' }
+    : { accept: 'application/json', authorization: `Bearer ${key}` })
+  const request = key => fetch(`${BASE_URL}/v1/models`, { headers: headersFor(key), signal })
+  let response
+  try {
+    response = await request(apiKey)
+    if ((response.status === 401 || response.status === 403) && apiKey !== undefined) {
+      response = await request(undefined)
+    }
+  } catch (error) {
+    if (signal.aborted) throw error
+    throw new CreditRefusal(502, 'gateway-unreachable', 'NaraRouter could not be reached. Check the connection and try again.')
+  }
+  if (!response.ok) {
+    throw new CreditRefusal(
+      502,
+      'gateway-error',
+      `NaraRouter answered HTTP ${String(response.status)} for the model list.`,
+    )
+  }
+  let body
+  try {
+    body = await response.json()
+  } catch {
+    throw new CreditRefusal(502, 'gateway-error', 'NaraRouter returned a model list this page could not read.')
+  }
+  if (typeof body !== 'object' || body === null || !Array.isArray(body.data)) {
+    throw new CreditRefusal(502, 'gateway-error', 'NaraRouter returned a model list this page could not read.')
+  }
+  const models = normalizeModels(body.data)
+  if (models.length === 0) {
+    throw new CreditRefusal(502, 'empty-model-list', 'NaraRouter reported no models in its listing.')
+  }
+  return models
+}
+
+/** Structural equality for the raw JSON values compared when skipping a config write. */
+function deepEqual(left, right) {
+  if (left === right) return true
+  if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object') return false
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false
+    return left.every((value, index) => deepEqual(value, right[index]))
+  }
+  const leftKeys = Object.keys(left)
+  const rightKeys = Object.keys(right)
+  if (leftKeys.length !== rightKeys.length) return false
+  return leftKeys.every(key => Object.hasOwn(right, key) && deepEqual(left[key], right[key]))
+}
+
+/**
+ * Find the provider row that serves the Nara route, when this profile has one.
+ * @param ctx - Host context carrying `configEditor`.
+ * @returns the configuration record for the row, or undefined.
+ */
+function findProviderRow(ctx) {
+  const rows = ctx.configEditor.configuration()
+  return rows.find(row => row.entry.options.id === PROVIDER_ROW_ID)
+}
+
+/**
+ * The model list currently configured on the provider row.
+ * @param row - a record from `configEditor.configuration()`.
+ * @returns the configured models, or an empty list.
+ */
+function configuredModels(row) {
+  const effective = row.entry.options.config?.models
+  if (Array.isArray(effective)) return effective
+  return Array.isArray(row.inherited?.models) ? row.inherited.models : []
+}
+
+/**
+ * The model-sync view for the browser: what is registered and how fresh it is.
+ * @param ctx - Host context carrying `configEditor`.
+ * @param state - in-memory sync state.
+ * @returns a JSON-safe summary.
+ */
+function describeModels(ctx, state) {
+  const row = findProviderRow(ctx)
+  const models = row === undefined ? [] : configuredModels(row)
+  return {
+    routeRegistered: row !== undefined,
+    count: models.length,
+    list: models.map(model => ({ id: model.id, name: typeof model.name === 'string' ? model.name : model.id })),
+    syncedAt: state.syncedAt,
+    syncing: state.syncing,
+    error: state.error,
+  }
+}
+
+/**
+ * Fetch the gateway's model list and make it the Nara route's model list.
+ *
+ * The first sync inserts the pi-ai provider row into the profile patch; every
+ * later sync edits its `models`. Existing entries keep their configured fields
+ * (a tuned context window, reasoning efforts) for ids the listing still offers,
+ * and an id the listing dropped is removed.
+ *
+ * @param ctx - Host context carrying `credentials` and `configEditor`.
+ * @param state - in-memory sync state.
+ * @returns the merged model list.
+ */
+async function syncModels(ctx, state) {
+  if (state.syncing) {
+    throw new CreditRefusal(409, 'sync-in-progress', 'A model sync is already running.')
+  }
+  state.syncing = true
+  try {
+    const resolved = await resolveKey(ctx)
+    const listed = await fetchModelListing(resolved?.key, AbortSignal.timeout(20_000))
+    const row = findProviderRow(ctx)
+    if (row === undefined) {
+      await ctx.configEditor.insert({
+        id: PROVIDER_ROW_ID,
+        name: PROVIDER_ROW_MODULE,
+        config: {
+          provider: PROVIDER_ROUTE,
+          displayName: PROVIDER_LABEL,
+          apiKeyEnv: KEY_REF,
+          api: PROVIDER_API,
+          baseURL: PROVIDER_BASE_URL,
+          models: listed,
+        },
+      })
+    } else {
+      const existing = configuredModels(row)
+      const existingById = new Map(
+        existing.filter(model => model !== null && typeof model === 'object' && typeof model.id === 'string')
+          .map(model => [model.id, model]),
+      )
+      const merged = listed.map(model => ({ ...model, ...(existingById.get(model.id) ?? {}) }))
+      if (!deepEqual(existing, merged)) {
+        await ctx.configEditor.edit(row.entry, (current, inherited) => ({
+          ...inherited,
+          ...current,
+          models: merged,
+        }))
+      }
+    }
+    state.syncedAt = new Date().toISOString()
+    state.error = null
+    return listed
+  } catch (error) {
+    state.error = error instanceof Error ? error.message : String(error)
+    throw error
+  } finally {
+    state.syncing = false
+  }
+}
+
+/**
+ * Attach the model-sync view to one account snapshot.
+ * @param ctx - Host context carrying `configEditor`.
+ * @param state - in-memory sync state.
+ * @param snapshot - the account payload.
+ * @returns the payload with a `models` field.
+ */
+function withModels(ctx, state, snapshot) {
+  return { ...snapshot, models: describeModels(ctx, state) }
+}
+
+/**
  * Resolve the key currently in force for the nara route.
  *
  * The credential store's `resolve` already applies its own precedence (a
@@ -229,18 +452,19 @@ async function resolveKey(ctx) {
  * longer authenticates reports `rejected` instead of pretending to be signed in.
  *
  * @param ctx - Host context.
+ * @param state - in-memory model-sync state.
  * @returns the payload for the browser.
  */
-async function readStatus(ctx) {
+async function readStatus(ctx, state) {
   const resolved = await resolveKey(ctx)
   if (resolved === undefined) {
-    return { signedIn: false, signedOutReason: 'no-key' }
+    return withModels(ctx, state, { signedIn: false, signedOutReason: 'no-key' })
   }
   const account = await fetchAccount(resolved.key, AbortSignal.timeout(15_000))
   if (account === undefined) {
-    return { signedIn: true, rejected: true, maskedKey: maskKey(resolved.key), source: resolved.source }
+    return withModels(ctx, state, { signedIn: true, rejected: true, maskedKey: maskKey(resolved.key), source: resolved.source })
   }
-  return { signedIn: true, rejected: false, maskedKey: maskKey(resolved.key), source: resolved.source, ...account }
+  return withModels(ctx, state, { signedIn: true, rejected: false, maskedKey: maskKey(resolved.key), source: resolved.source, ...account })
 }
 
 /**
@@ -253,8 +477,7 @@ async function readStatus(ctx) {
  * @param apiKey - the candidate key from the browser.
  * @returns the fresh account snapshot.
  */
-async function signIn(ctx, apiKey) {
-  if (!KEY_PATTERN.test(apiKey)) {
+async function signIn(ctx, apiKey) {  if (!KEY_PATTERN.test(apiKey)) {
     throw new CreditRefusal(400, 'invalid-key-format', 'That does not look like a NaraRouter key. Keys start with sk-nry-.')
   }
   const account = await fetchAccount(apiKey, AbortSignal.timeout(15_000))
@@ -275,12 +498,13 @@ async function signIn(ctx, apiKey) {
  * Remove the stored key. The `nara` provider falls back to the environment
  * variable the profile declares, if one is set.
  * @param ctx - Host context carrying `credentials`.
+ * @param state - in-memory model-sync state.
  * @returns the resulting status.
  */
-async function signOut(ctx) {
+async function signOut(ctx, state) {
   await ctx.credentials.unset(KEY_REF)
   await ctx.credentials.deleteRecord(RECORD_KEY)
-  return readStatus(ctx)
+  return readStatus(ctx, state)
 }
 
 /**
@@ -318,15 +542,18 @@ async function respond(req, res, method, run) {
 }
 
 /**
- * Register the three account routes.
+ * Register the account and model-sync routes.
  * @param ctx - Host context whose row inserted this plugin.
  */
 export function apply(ctx) {
+  /** In-memory model-sync state; the configured list itself lives in the profile patch. */
+  const state = { syncedAt: null, error: null, syncing: false }
+
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: STATUS_PATH,
     auth: 'required',
-    handler: (req, res) => respond(req, res, 'GET', () => readStatus(ctx)),
+    handler: (req, res) => respond(req, res, 'GET', () => readStatus(ctx, state)),
   }), `nara-credits: GET ${STATUS_PATH}`)
 
   ctx.effect(() => ctx.webServer.register({
@@ -351,7 +578,15 @@ export function apply(ctx) {
         return
       }
       try {
-        sendJson(res, 200, await signIn(ctx, body.apiKey))
+        const snapshot = await signIn(ctx, body.apiKey)
+        // A new key may belong to a plan with a different model list, so sign-in
+        // refreshes the catalog; a failed refresh must not undo the sign-in.
+        try {
+          await syncModels(ctx, state)
+        } catch (error) {
+          console.warn(`nara-credits: model sync after sign-in failed: ${error instanceof Error ? error.message : String(error)}`)
+        }
+        sendJson(res, 200, withModels(ctx, state, snapshot))
       } catch (error) {
         if (error instanceof CreditRefusal) {
           sendJson(res, error.status, { ok: false, code: error.code, message: error.message })
@@ -368,6 +603,42 @@ export function apply(ctx) {
     kind: 'exact',
     path: SIGN_OUT_PATH,
     auth: 'required',
-    handler: (req, res) => respond(req, res, 'POST', () => signOut(ctx)),
+    handler: (req, res) => respond(req, res, 'POST', () => signOut(ctx, state)),
   }), `nara-credits: POST ${SIGN_OUT_PATH}`)
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: SYNC_PATH,
+    auth: 'required',
+    handler: (req, res) => respond(req, res, 'POST', async () => {
+      await syncModels(ctx, state)
+      return readStatus(ctx, state)
+    }),
+  }), `nara-credits: POST ${SYNC_PATH}`)
+
+  // Startup refresh, delayed past boot so the profile patches this plugin reads
+  // are fully composed. A config write cannot run inside an in-flight HMR or
+  // boot transaction, so a failed attempt retries a few times before it is
+  // recorded for the page; a sign-in or button press retries later regardless.
+  ctx.effect(() => {
+    let timer
+    let disposed = false
+    let attempt = 0
+    const schedule = delay => {
+      timer = setTimeout(() => {
+        if (disposed) return
+        void syncModels(ctx, state).catch(error => {
+          if (disposed) return
+          attempt += 1
+          if (attempt < 5) {
+            schedule(4000)
+            return
+          }
+          console.warn(`nara-credits: startup model sync failed: ${error instanceof Error ? error.message : String(error)}`)
+        })
+      }, delay)
+    }
+    schedule(1500)
+    return () => { disposed = true; clearTimeout(timer) }
+  }, 'nara-credits: startup model sync')
 }

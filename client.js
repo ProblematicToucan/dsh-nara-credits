@@ -28,6 +28,7 @@ window.__ModuleLoader__.load({
     const STATUS_ROUTE = 'nara-credits/status'
     const SIGN_IN_ROUTE = 'nara-credits/sign-in'
     const SIGN_OUT_ROUTE = 'nara-credits/sign-out'
+    const SYNC_ROUTE = 'nara-credits/sync-models'
     /** How often a visible panel re-reads the balance. */
     const REFRESH_MS = 60_000
 
@@ -81,6 +82,17 @@ window.__ModuleLoader__.load({
       'signOut.confirm': 'Sign out and delete the saved key? The nara provider stops working until you sign in again, and NaraRouter never shows a saved key twice, so this cannot be undone.',
       'signOut.confirmYes': 'Delete the key',
       'signOut.confirmNo': 'Keep it',
+      'models.title': 'Nara models',
+      'models.hint': 'Fetches the model list from NaraRouter and writes it to the nara route in DeepSeek Harness, so the model selector stays current.',
+      'models.count': '{count} models on the nara route',
+      'models.countOne': '1 model on the nara route',
+      'models.empty': 'No models are registered yet. Sync to fetch the current list.',
+      'models.routeMissing': 'The nara provider route is not in this profile yet. Syncing adds it.',
+      'models.synced': 'Last synced {when}',
+      'models.neverSynced': 'Never synced in this session',
+      'models.listSummary': 'Show the {count} model ids',
+      'models.sync': 'Sync models',
+      'models.syncing': 'Syncing...',
       'actions.retry': 'Retry',
     }
 
@@ -193,6 +205,9 @@ window.__ModuleLoader__.load({
       '.nrc-badge{display:inline-flex;align-items:center;gap:6px;padding:2px 8px;border-radius:999px;background:var(--dsw-alias-bg-layer-3);font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary);font-variant-numeric:tabular-nums}',
       '.nrc-rejected{display:flex;flex-direction:column;gap:8px}',
       '.nrc-confirm{display:flex;flex-direction:column;gap:8px;padding:10px 12px;border-radius:var(--dsw-radius-md,8px);background:var(--dsw-alias-bg-layer-3)}',
+      '.nrc-models{display:flex;flex-direction:column;gap:6px}',
+      '.nrc-models-summary{cursor:pointer;font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary)}',
+      '.nrc-model-list{box-sizing:border-box;margin:0;padding-left:18px;display:flex;flex-direction:column;gap:3px;max-height:240px;overflow:auto;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}',
     ].join('\n')
 
     /** Small wallet glyph for the Settings nav entry. */
@@ -348,6 +363,40 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * The model-sync card: how many models the nara route carries, when it was
+     * last fetched, and the button that fetches the gateway's current listing.
+     * @param props - the snapshot's models view, the Host call, and the locale seat.
+     * @returns the card.
+     */
+    function ModelsCard({ models, t, busy, error, onSync }) {
+      const count = typeof models?.count === 'number' ? models.count : 0
+      const synced = resetText(models?.syncedAt)
+      const failure = error ?? (typeof models?.error === 'string' && models.error !== '' ? models.error : null)
+      const countText = count === 1 ? t('models.countOne') : t('models.count', { count: String(count) })
+      const list = Array.isArray(models?.list) ? models.list : []
+      return h('div', { className: 'nrc-card' },
+        h('div', { className: 'nrc-head' },
+          h('span', { className: 'nrc-dot' }),
+          h('span', { className: 'nrc-title' }, t('models.title'))),
+        h('p', { className: 'nrc-muted' }, t('models.hint')),
+        h('div', { className: 'nrc-row' },
+          h('span', { className: 'nrc-row-label' }, count === 0 ? t('models.empty') : countText),
+          h('span', { className: 'nrc-row-value' }, synced === null ? t('models.neverSynced') : t('models.synced', { when: synced }))),
+        models?.routeRegistered === false ? h('p', { className: 'nrc-muted' }, t('models.routeMissing')) : null,
+        failure === null ? null : h('p', { className: 'nrc-error', role: 'alert' }, failure),
+        h('div', { className: 'nrc-actions' },
+          h('button', { type: 'button', className: 'nrc-button', disabled: busy, onClick: onSync },
+            busy ? t('models.syncing') : t('models.sync'))),
+        list.length === 0
+          ? null
+          : h('details', { className: 'nrc-models' },
+            h('summary', { className: 'nrc-models-summary' }, t('models.listSummary', { count: String(list.length) })),
+            h('ul', { className: 'nrc-model-list' },
+              list.map(model => h('li', { key: model.id },
+                model.name && model.name !== model.id ? `${model.name} (${model.id})` : model.id)))))
+    }
+
+    /**
      * The `settings.section` entry: one page titled Nara credits.
      * @param props - the snapshot hook, the Host calls, and the locale seat.
      * @returns the settings page.
@@ -370,6 +419,17 @@ window.__ModuleLoader__.load({
       }
       const signIn = key => run(() => actions.signIn(key))
       const signOut = () => run(() => actions.signOut())
+      const [modelsBusy, setModelsBusy] = React.useState(false)
+      const [modelsError, setModelsError] = React.useState(null)
+      const syncModels = () => {
+        setModelsBusy(true)
+        setModelsError(null)
+        actions.syncModels()
+          .catch(reason => {
+            setModelsError(reason instanceof Error && reason.message ? reason.message : t('status.error'))
+          })
+          .finally(() => { setModelsBusy(false) })
+      }
       const refresh = () => {
         setFailed(false)
         actions.refresh().catch(() => { setFailed(true) })
@@ -400,7 +460,10 @@ window.__ModuleLoader__.load({
               status === 'error' && error !== null
                 ? h('p', { className: 'nrc-error', role: 'alert' }, error) : null,
               h(SignInCard, { t, busy, error: actionError, onSignIn: signIn }))
-            : null))
+            : null,
+          data === null
+            ? null
+            : h(ModelsCard, { models: data.models, t, busy: modelsBusy, error: modelsError, onSync: syncModels })))
     }
 
     return {
@@ -462,6 +525,7 @@ window.__ModuleLoader__.load({
           refresh,
           signIn: apiKey => post(SIGN_IN_ROUTE, { apiKey }),
           signOut: () => post(SIGN_OUT_ROUTE),
+          syncModels: () => post(SYNC_ROUTE),
         }
 
         // Refreshing on mount keeps the page honest across restarts, and the

@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Nara credits",
-    "description": "Shows your NaraRouter credit balance, daily token quota, usage and key in a Nara credits page in Settings, and signs in with a NaraRouter API key so the nara model provider keeps working.",
+    "description": "Shows your NaraRouter credit balance, daily token quota, usage and key in a Nara credits page in Settings, signs in with a NaraRouter API key, and syncs the latest NaraRouter model list onto the nara provider route so the model selector stays current.",
     "detail": "docs/DETAIL.md"
   }
 }
