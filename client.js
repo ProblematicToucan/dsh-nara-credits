@@ -394,6 +394,8 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = React.useState(false)
       const [actionError, setActionError] = React.useState(null)
       const [failed, setFailed] = React.useState(false)
+      const [modelsBusy, setModelsBusy] = React.useState(false)
+      const [modelsError, setModelsError] = React.useState(null)
       const run = async (operation) => {
         setBusy(true)
         setActionError(null)
@@ -407,8 +409,6 @@ window.__ModuleLoader__.load({
       }
       const signIn = key => run(() => actions.signIn(key))
       const signOut = () => run(() => actions.signOut())
-      const [modelsBusy, setModelsBusy] = React.useState(false)
-      const [modelsError, setModelsError] = React.useState(null)
       const syncModels = () => {
         setModelsBusy(true)
         setModelsError(null)

@@ -310,13 +310,26 @@ function deepEqual(left, right) {
 }
 
 /**
- * Find the provider row that serves the Nara route, when this profile has one.
+ * Find the provider row that currently serves the Nara route.
+ *
+ * The plugin inserts its row as `llm-pi-ai-nara`, but a profile may already
+ * serve the same route from a row the user added or from the adapter row's
+ * `providers` dictionary. Matching on the route key rather than on the row id
+ * keeps a sync from inserting a second declaration of the same route, whose
+ * precedence would then depend on declaration order.
+ *
  * @param ctx - Host context carrying `configEditor`.
- * @returns the configuration record for the row, or undefined.
+ * @returns the configuration record for the serving row, or undefined.
  */
 function findProviderRow(ctx) {
   const rows = ctx.configEditor.configuration()
-  return rows.find(row => row.entry.options.id === PROVIDER_ROW_ID)
+  const servesNara = row => {
+    const current = row.entry.options.config ?? {}
+    const inherited = row.inherited ?? {}
+    return current.provider === PROVIDER_ROUTE || inherited.provider === PROVIDER_ROUTE
+  }
+  // Prefer this plugin's own row so a later sync keeps writing one place.
+  return rows.find(row => row.entry.options.id === PROVIDER_ROW_ID) ?? rows.find(servesNara)
 }
 
 /**
@@ -521,6 +534,27 @@ async function signOut(ctx, state) {
 }
 
 /**
+ * Send one failure response.
+ *
+ * A {@link CreditRefusal} carries text written for a person and travels
+ * unchanged. Anything else is an internal fault whose message may name a
+ * Loader or filesystem detail, so it is logged Host-side and the browser gets a
+ * fixed sentence with the code to branch on; the code is all the page needs.
+ *
+ * @param res - the response to write.
+ * @param error - whatever the operation threw.
+ * @param message - user-facing text for the internal-fault case.
+ */
+function sendFailure(res, error, message) {
+  if (error instanceof CreditRefusal) {
+    sendJson(res, error.status, { ok: false, code: error.code, message: error.message })
+    return
+  }
+  console.warn(`nara-credits: ${error instanceof Error ? error.message : String(error)}`)
+  sendJson(res, 500, { ok: false, code: 'failed', message })
+}
+
+/**
  * Answer one request on a route the web server already authorized.
  *
  * Authentication is the web server's job since DSH 0.3.0: every registration
@@ -544,14 +578,23 @@ async function respond(req, res, method, run) {
   try {
     sendJson(res, 200, await run())
   } catch (error) {
-    if (error instanceof CreditRefusal) {
-      sendJson(res, error.status, { ok: false, code: error.code, message: error.message })
-      return
-    }
-    const message = error instanceof Error ? error.message : String(error)
-    console.warn(`nara-credits: ${message}`)
-    sendJson(res, 500, { ok: false, code: 'failed', message: `The account request failed: ${message}` })
+    sendFailure(res, error, 'The account request failed inside DeepSeek Harness. Its log has the detail.')
   }
+}
+
+/**
+ * Reject a request whose method is not the one this route serves.
+ * @param req - the incoming request.
+ * @param res - the response to write.
+ * @param method - the only accepted method.
+ * @returns true when the request was answered and the caller must stop.
+ */
+function rejectMethod(req, res, method) {
+  if (req.method === method) return false
+  res.statusCode = 405
+  res.setHeader('allow', method)
+  res.end()
+  return true
 }
 
 /**
@@ -574,12 +617,7 @@ export function apply(ctx) {
     path: SIGN_IN_PATH,
     auth: 'required',
     handler: async (req, res) => {
-      if (req.method !== 'POST') {
-        res.statusCode = 405
-        res.setHeader('allow', 'POST')
-        res.end()
-        return
-      }
+      if (rejectMethod(req, res, 'POST')) return
       const essence = String(req.headers['content-type'] ?? '').split(';', 1)[0]?.trim().toLowerCase()
       if (essence !== 'application/json') {
         sendJson(res, 415, { ok: false, code: 'unsupported-media-type', message: 'content-type must be application/json' })
@@ -601,13 +639,7 @@ export function apply(ctx) {
         }
         sendJson(res, 200, withModels(ctx, state, snapshot))
       } catch (error) {
-        if (error instanceof CreditRefusal) {
-          sendJson(res, error.status, { ok: false, code: error.code, message: error.message })
-          return
-        }
-        const message = error instanceof Error ? error.message : String(error)
-        console.warn(`nara-credits: ${message}`)
-        sendJson(res, 500, { ok: false, code: 'failed', message: `The key could not be saved: ${message}` })
+        sendFailure(res, error, 'The key was not saved because DeepSeek Harness hit an internal error. Its log has the detail.')
       }
     },
   }), `nara-credits: POST ${SIGN_IN_PATH}`)
