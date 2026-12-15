@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Nara credits">
+  <defs>
+    <linearGradient id="nrc-icon-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1f2a44"/>
+      <stop offset="1" stop-color="#0f1626"/>
+    </linearGradient>
+    <linearGradient id="nrc-icon-coin" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffd479"/>
+      <stop offset="1" stop-color="#e8a33d"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#nrc-icon-bg)"/>
+  <path d="M14 22.5h26a6 6 0 0 1 6 6v3" fill="none" stroke="#8fa3c8" stroke-width="3" stroke-linecap="round"/>
+  <rect x="14" y="20" width="36" height="26" rx="7" fill="none" stroke="#8fa3c8" stroke-width="3"/>
+  <circle cx="40" cy="33" r="6.5" fill="url(#nrc-icon-coin)"/>
+  <path d="M40 29.6v6.8M37.9 31.2h3.4a1.5 1.5 0 0 1 0 3h-2.6a1.5 1.5 0 0 0 0 3h3.4" fill="none" stroke="#5a3d0e" stroke-width="1.5" stroke-linecap="round"/>
+  <path d="M20 26v14" stroke="#6f82a6" stroke-width="2.5" stroke-linecap="round"/>
+</svg>
