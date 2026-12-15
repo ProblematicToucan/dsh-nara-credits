@@ -1,5 +1,9 @@
 # dsh-nara-credits
 
+[![DeepSeek Harness plugin](https://img.shields.io/badge/DeepSeek%20Harness-plugin-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)
+[![Requires DSH 0.3.0+](https://img.shields.io/badge/DSH-%E2%89%A50.3.0-4D6BFE?style=flat-square)](https://github.com/deepseek-ai/deepseek-harness)
+[![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f?style=flat-square)](LICENSE)
+
 A DeepSeek Harness plugin that adds a **Nara credits** page to Settings for [NaraRouter](https://router.bynara.id), and signs the `nara` model provider in with a NaraRouter API key.
 
 ## What it does
